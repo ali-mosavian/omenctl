@@ -1,0 +1,21 @@
+[Unit]
+Description=OMEN 886C adaptive CPU and rear fan control
+After=systemd-modules-load.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStartPre=/usr/sbin/modprobe omen886c
+ExecStart=/usr/local/bin/omenctl quiet continuous
+WatchdogSec=10
+WatchdogSignal=SIGKILL
+TimeoutStartSec=20
+Restart=always
+RestartSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

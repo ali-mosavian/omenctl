@@ -1,0 +1,14 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+bin=./target/release/omenctl
+case "${1:-}" in
+  status|fan|quiet)
+    if [[ -c /dev/omen886c ]]; then exec sudo "$bin" "$@"; fi
+    sudo insmod ./driver/omen886c.ko
+    trap 'sudo rmmod omen886c' EXIT
+    for i in {1..20}; do [[ -c /dev/omen886c ]] && break; sleep .05; done
+    sudo "$bin" "$@";;
+  rgb|ram) exec sudo "$bin" "$@";;
+  *) exec "$bin" "$@";;
+esac

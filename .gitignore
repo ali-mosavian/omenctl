@@ -1,0 +1,6 @@
+/target/
+/driver/*
+!/driver/Makefile
+!/driver/*.h
+!/driver/omen886c.c
+/logs/
