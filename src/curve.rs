@@ -69,34 +69,100 @@ impl Sensors {
 pub fn prerequisites() -> Result<()> {
     Sensors::new().map(|_| ())
 }
+mod budget;
+mod power;
 mod ramp;
 use ramp::Ramp;
 #[cfg(test)]
 use ramp::target;
-fn wants_override(s: &Sample, active: bool) -> bool {
-    let [_, _, _, _, ec, _, _, _, _, cpu, rear] = s.0;
-    if active {
-        ec > 60 && !s.restored()
+fn wants_override(s: &Sample, peak: u16, idle: Option<&mut u8>) -> bool {
+    let [_, _, _, _, ec, _, _, _, _, cpu, rear, ..] = s.0;
+    if let Some(ticks) = idle {
+        // The EC can still be cooling down when the CPU starts the next batch.
+        *ticks = if ec.max(peak) <= 60 { *ticks + 1 } else { 0 };
+        !s.restored() && *ticks < 7 && (ec.max(peak) > 60 || s.0[3] >= 2450)
     } else {
-        ec >= 70 && s.restored() && cpu <= 43 && rear <= 72
+        ec >= 70
+            && peak >= 60
+            && s.restored()
+            && cpu <= ramp::BOOST[0].into()
+            && rear <= ramp::BOOST[1].into()
     }
 }
 
 struct Override {
     device: File,
     ramp: Ramp,
+    intake: ramp::Intake,
+    idle: u8,
 }
-fn tick(active: &mut Option<Override>, s: &Sample, peak: Option<u16>) -> Result<()> {
-    let request = peak.map(|t| ramp::Request::new(s.0[4], t)).transpose()?;
-    let Some(request) = request.filter(|_| wants_override(s, active.is_some())) else {
-        // Closing the owner's descriptor releases both channels in the driver.
+fn command(op: u8, mut send: impl FnMut() -> std::io::Result<usize>) -> std::io::Result<usize> {
+    // A renewal can collide with the watchdog at mutex_trylock before any register write.
+    match send() {
+        Err(e) if op == 4 && e.kind() == std::io::ErrorKind::ResourceBusy => {
+            thread::sleep(Duration::from_millis(2));
+            send()
+        }
+        result => result,
+    }
+}
+
+#[test]
+fn busy_renewal_dropped_all_fans_and_restarted_the_pump_ramp() {
+    use std::io::ErrorKind::{ResourceBusy, TimedOut};
+    for (op, error, retry) in [
+        (4, ResourceBusy, true),
+        (5, ResourceBusy, false),
+        (4, TimedOut, false),
+    ] {
+        let mut results = [Err(error.into()), Ok(4)].into_iter();
+        let result = command(op, || results.next().unwrap());
+        assert_eq!(
+            result.map_err(|e| e.kind()),
+            if retry { Ok(4) } else { Err(error) }
+        );
+    }
+    let mut calls = 0;
+    assert!(
+        command(4, || {
+            calls += 1;
+            Err(ResourceBusy.into())
+        })
+        .is_err()
+    );
+    assert_eq!(calls, 2);
+}
+
+fn tick(
+    active: &mut Option<Override>,
+    s: &Sample,
+    peak: Option<u16>,
+    watts: Option<u16>,
+    managed: bool,
+) -> Result<()> {
+    let mut request = peak.map(|t| ramp::Request::new(s.0[4], t)).transpose()?;
+    if let Some(req) = &mut request {
+        req.watts = watts;
+        req.pump_rpm = s.0[3];
+        req.managed = managed;
+    }
+    let Some(request) = request.filter(|req| {
+        if req.predictive() && s.restored() {
+            return active.is_none();
+        }
+        if req.ended() && (s.0[9] < 30 || s.0[10] < 48) {
+            return false;
+        }
+        wants_override(s, req.peak, active.as_mut().map(|state| &mut state.idle))
+    }) else {
+        // Closing the owner's descriptor releases all three fans and any active pump ramp.
         if active.take().is_some() && !sample()?.restored() {
             return Err("automatic control could not be verified".into());
         }
         return Ok(());
     };
     let (op, mut state) = if let Some(state) = active.take() {
-        if s.0[6] != 17 || s.0[8] != 17 {
+        if s.0[6] != 17 || s.0[8] != 17 || s.0[12] != 17 {
             return Err("unexpected override state".into());
         }
         (4, state)
@@ -104,17 +170,23 @@ fn tick(active: &mut Option<Override>, s: &Sample, peak: Option<u16>) -> Result<
         let Some(ramp) = Ramp::start([s.0[9] as u8, s.0[10] as u8], request) else {
             return Ok(());
         };
+        let Some(intake) = ramp::Intake::start(s.0[13]) else {
+            return Ok(());
+        };
         (
-            3,
+            if request.predictive() { 5 } else { 3 },
             Override {
                 device: File::options().write(true).open(DEVICE)?,
                 ramp,
+                intake,
+                idle: 0,
             },
         )
     };
     let next = state.ramp.advance(request);
-    match state.device.write(&[op, next[0], next[1]]) {
-        Ok(3) => (),
+    let front = state.intake.advance(request, s.0[4]);
+    match command(op, || state.device.write(&[op, next[0], next[1], front])) {
+        Ok(4) => (),
         Ok(_) => return Err("short fan command".into()),
         // Firmware can still be ramping the pump when the CPU warms up.
         Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => {
@@ -134,18 +206,58 @@ fn control(sensors: &Sensors, duration: Duration, service: Option<&UnixDatagram>
     let start = Instant::now();
     let mut active = None;
     let mut reported = None;
+    let mut cooldown = None;
+    let mut power = power::Power::default();
+    let mut budget = budget::Budget::new(service.is_some());
     while start.elapsed() < duration {
-        let s = sample()?;
-        let peak = sensors.hottest()?;
-        tick(&mut active, &s, peak)?;
-        let mode = if peak.is_none() {
-            "Waiting for valid CPU sensor readings"
-        } else if active.is_some() {
-            "Adaptive fan curve"
-        } else if s.restored() {
-            "Firmware cooling, monitoring"
-        } else {
-            "Fan control unavailable, monitoring"
+        let cycle = (|| -> Result<_> {
+            let s = sample()?;
+            let peak = sensors.hottest()?;
+            let guarded = cooldown.is_some_and(|until| Instant::now() < until);
+            if !guarded {
+                let watts = power.sample();
+                tick(&mut active, &s, peak, watts, budget.active())?;
+                budget.update(
+                    active
+                        .as_ref()
+                        .and(peak.zip(watts))
+                        .map(|(cpu, w)| (cpu.max(s.0[4]), w, s.0[3])),
+                );
+                cooldown = None;
+            }
+            Ok((s, peak, guarded))
+        })();
+        let mode = match cycle {
+            Err(e) if service.is_some() => {
+                // Release before reporting. Never hold an override on stale telemetry.
+                drop(active.take());
+                budget.update(None);
+                if cooldown.is_none() || cooldown.is_some_and(|until| Instant::now() >= until) {
+                    eprintln!("Cooling guard: {e}");
+                }
+                cooldown = Some(Instant::now() + Duration::from_secs(10));
+                "Cooling guard, monitoring"
+            }
+            Err(e) => return Err(e),
+            Ok((s, peak, guarded)) => {
+                let mode = if guarded {
+                    "Cooling guard, monitoring"
+                } else if peak.is_none() {
+                    "Waiting for valid CPU sensor readings"
+                } else if active.is_some() {
+                    "Adaptive fan curve"
+                } else if s.restored() {
+                    "Firmware cooling, monitoring"
+                } else {
+                    "Fan control unavailable, monitoring"
+                };
+                if service.is_none() {
+                    let peak = peak.map_or_else(|| "unknown".into(), |t| format!("{t}°C"));
+                    println!("{:.1}s peak {peak} {mode}", start.elapsed().as_secs_f32());
+                    s.show();
+                }
+                mode
+            }
         };
         if let Some(socket) = service {
             if reported != Some(mode) {
@@ -156,16 +268,15 @@ fn control(sensors: &Sensors, duration: Duration, service: Option<&UnixDatagram>
             } else {
                 socket.send(b"WATCHDOG=1")?;
             }
-        } else {
-            let peak = peak.map_or_else(|| "unknown".into(), |t| format!("{t}°C"));
-            println!("{:.1}s peak {peak} {mode}", start.elapsed().as_secs_f32());
-            s.show();
         }
         thread::sleep(Duration::from_millis(500).min(duration.saturating_sub(start.elapsed())));
     }
     Ok(())
 }
 pub fn run(arg: &str) -> Result<()> {
+    if arg == "restore-power" && std::env::var("OMENCTL_ADAPTIVE_POWER").as_deref() == Ok("1") {
+        return budget::restore();
+    }
     let (duration, service) = if arg == "continuous" {
         let socket = UnixDatagram::unbound()?;
         socket.connect(
@@ -196,20 +307,42 @@ mod tests {
     use super::*;
     #[test]
     fn idle_waits_for_load_and_releases_on_cooldown() {
-        let idle = Sample([562, 898, 571, 1595, 39, 35, 1, 35, 1, 0, 32]);
+        let idle = Sample([
+            562, 898, 571, 1595, 39, 35, 1, 35, 1, 0, 32, 30, 1, 18, 100, 1, 38,
+        ]);
         let mut active = None;
-        tick(&mut active, &idle, Some(38)).unwrap();
+        tick(&mut active, &idle, Some(38), None, false).unwrap();
         assert!(active.is_none());
-        let mut s = Sample([2317, 1958, 568, 2997, 81, 35, 1, 35, 1, 34, 52]);
-        assert!(wants_override(&s, false));
+        let mut s = Sample([
+            2317, 1958, 568, 2997, 81, 35, 1, 35, 1, 34, 52, 30, 1, 18, 100, 1, 38,
+        ]);
+        assert!(wants_override(&s, 80, None));
         s.0[4] = 65;
-        assert!(!wants_override(&s, false));
+        assert!(!wants_override(&s, 80, None));
         s.0[6] = 17;
         s.0[8] = 17;
-        assert!(wants_override(&s, true));
+        let mut ticks = 0;
+        assert!(wants_override(&s, 65, Some(&mut ticks)));
         s.0[4] = 60;
-        assert!(!wants_override(&s, true));
-        assert!(tick(&mut active, &idle, Some(93)).is_err());
+        for _ in 0..6 {
+            assert!(wants_override(&s, 55, Some(&mut ticks)));
+        }
+        assert!(!wants_override(&s, 55, Some(&mut ticks)));
+        assert!(tick(&mut active, &idle, Some(93), None, false).is_err());
+    }
+    #[test]
+    fn brief_batch_gap_released_both_fans_just_as_load_resumed() {
+        let s = Sample([
+            2870, 2813, 575, 3019, 60, 43, 17, 72, 17, 43, 72, 30, 1, 18, 100, 1, 38,
+        ]);
+        let mut ticks = 0;
+        for peak in [49, 60, 60, 68, 77, 81, 81, 83, 83] {
+            assert!(wants_override(&s, peak, Some(&mut ticks)));
+        }
+        assert_eq!(ticks, 0);
+        let mut slow = s;
+        slow.0[3] = 2400;
+        assert!(!wants_override(&slow, 55, Some(&mut ticks)));
     }
     #[test]
     fn monotone_and_bounded() {
@@ -218,7 +351,7 @@ mod tests {
             for ec in 15..89 {
                 let d = target(ec, peak).unwrap();
                 for i in 0..2 {
-                    assert!(d[i] >= last[i] && d[i] >= [30, 48][i] && d[i] <= [43, 72][i]);
+                    assert!(d[i] >= last[i] && d[i] >= [30, 48][i] && d[i] <= ramp::MAX[i]);
                 }
                 last = d;
             }
@@ -229,7 +362,7 @@ mod tests {
         for (a, b) in [(0, 80), (80, 0), (89, 85), (84, 93)] {
             assert!(target(a, b).is_err());
         }
-        assert_eq!(target(81, 92).unwrap(), [43, 72]);
+        assert_eq!(target(81, 92).unwrap(), ramp::MAX);
     }
 
     #[test]
@@ -277,4 +410,42 @@ mod tests {
         fs::remove_file(counter).unwrap();
         fs::remove_dir(path).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires idle Omen for telemetry only"]
+fn guard_at_93c_used_to_exit_without_watchdog_heartbeat() {
+    let path = std::env::temp_dir().join(format!("omenctl-hot-{}", std::process::id()));
+    fs::write(&path, "93000\n").unwrap();
+    let sensors = Sensors {
+        temps: vec![path.clone()],
+        counters: vec![],
+    };
+    let (a, b) = UnixDatagram::pair().unwrap();
+    let result = control(&sensors, Duration::from_millis(750), Some(&a));
+    fs::remove_file(path).unwrap();
+    result.unwrap();
+    b.set_nonblocking(true).unwrap();
+    for _ in 0..2 {
+        let mut buf = [0; 512];
+        let n = b.recv(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("WATCHDOG=1"));
+    }
+}
+
+#[test]
+fn stale_ec_reading_started_the_fans_after_a_burst_ended() {
+    let s = Sample([
+        1434, 1152, 564, 3000, 74, 35, 1, 35, 1, 21, 36, 30, 1, 18, 100, 1, 38,
+    ]);
+    assert!(!wants_override(&s, 48, None));
+}
+
+#[test]
+fn cold_pump_released_the_override_every_other_tick_under_load() {
+    let s = Sample([
+        569, 910, 573, 1616, 48, 12, 17, 36, 17, 0, 33, 19, 17, 18, 100, 1, 38,
+    ]);
+    assert!(wants_override(&s, 70, Some(&mut 0)));
 }

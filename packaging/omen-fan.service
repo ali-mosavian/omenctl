@@ -1,5 +1,5 @@
 [Unit]
-Description=OMEN 886C adaptive CPU and rear fan control
+Description=OMEN 886C adaptive CPU, rear and front fan control
 After=systemd-modules-load.service
 StartLimitIntervalSec=0
 

@@ -31,12 +31,12 @@ Check fan compatibility, USB lighting and host SMBus adapters without probing RA
         }
         "status" => {
             "omenctl status
-Read the controller temperature, CPU and rear RPM, duty and control mode,
-front fan RPM and pump RPM. Requires the omen886c driver."
+Read the controller temperature, CPU, rear and front RPM, duty and control mode,
+and pump RPM, duty and control mode. Requires the omen886c driver."
         }
         "fan" => {
             "omenctl fan cpu|rear PERCENT SECONDS
-Request 35–100% duty for 1–30 seconds. Front and pump are read-only.
+Request 35–100% duty for 1–30 seconds. The front fan and pump have no manual pulse command.
 Check omenctl status first. Stop omen-fan.service before manual tests.
 Reductions require under 70°C and at most five points below current duty.
     sudo omenctl fan cpu 40 3"
@@ -44,7 +44,8 @@ Reductions require under 70°C and at most five points below current duty.
         "quiet" => {
             "omenctl quiet SECONDS
 Run in the foreground for 1–86400 seconds. Ctrl-C releases the fans.
-Firmware handles idle. Adaptive control can engage at 70°C and releases at 60°C.
+Firmware handles idle. Adaptive control responds to CPU package power from 140 W or HP temperature from 70°C.
+A power-triggered takeover ramps the pump and holds it until fan control ends.
 For boot use the packaged omen-fan.service. Do not start a second controller.
     sudo omenctl quiet 300"
         }

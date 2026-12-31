@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 pub(crate) const DEVICE: &str = "/dev/omen886c";
-pub(crate) struct Sample(pub(crate) [u16; 11]);
+pub(crate) struct Sample(pub(crate) [u16; 17]);
 impl Sample {
     fn parse(s: &str) -> Result<Self> {
         let v = s
@@ -16,7 +16,7 @@ impl Sample {
         Ok(Self(v.try_into().map_err(|_| "invalid telemetry length")?))
     }
     pub(crate) fn restored(&self) -> bool {
-        self.0[5..9] == [35, 1, 35, 1]
+        self.0[5..9] == [35, 1, 35, 1] && self.0[11..13] == [30, 1] && self.0[14..16] == [100, 1]
     }
     fn pulse_range(&self, duty: u16) -> Option<u16> {
         let [cpu, rear, front, pump, temp, ..] = self.0;
@@ -46,12 +46,32 @@ impl Sample {
         );
     }
     pub(crate) fn show(&self) {
-        let [cpu, rear, front, pump, temp, _, c, _, r, d1, d2] = self.0;
+        let [
+            cpu,
+            rear,
+            front,
+            pump,
+            temp,
+            _,
+            c,
+            _,
+            r,
+            d1,
+            d2,
+            _,
+            f,
+            d3,
+            _,
+            p,
+            d4,
+        ] = self.0;
         let mode = |m: u16| if m & 16 == 0 { "auto" } else { "manual" };
         println!(
-            "{temp}°C  CPU {cpu} RPM {d1}% {}  rear {rear} RPM {d2}% {}  front {front} RPM  pump {pump} RPM",
+            "{temp}°C  CPU {cpu} RPM {d1}% {}  rear {rear} RPM {d2}% {}  front {front} RPM {d3}% {}  pump {pump} RPM {d4}% {}",
             mode(c),
-            mode(r)
+            mode(r),
+            mode(f),
+            mode(p)
         );
     }
 }
@@ -114,7 +134,9 @@ mod tests {
     use super::*;
     #[test]
     fn pulse_hints_follow_idle_and_temperature_guards() {
-        let mut s = Sample([562, 898, 571, 1595, 39, 35, 1, 35, 1, 0, 32]);
+        let mut s = Sample([
+            562, 898, 571, 1595, 39, 35, 1, 35, 1, 0, 32, 30, 1, 18, 100, 1, 38,
+        ]);
         assert_eq!(s.pulse_range(0), None);
         assert_eq!(s.pulse_range(32), Some(35));
         assert_eq!(s.pulse_range(60), Some(55));
@@ -140,20 +162,28 @@ mod tests {
     #[test]
     fn actual_readings_detect_active_override() {
         assert!(
-            Sample::parse("2317 1958 568 2997 81 35 1 35 1 34 52")
+            Sample::parse("2317 1958 568 2997 81 35 1 35 1 34 52 30 1 18 100 1 38")
                 .unwrap()
                 .restored()
         );
         assert!(
-            !Sample::parse("2312 3825 581 2992 81 35 1 100 17 34 99")
+            !Sample::parse("2312 3825 581 2992 81 35 1 100 17 34 99 30 1 18 100 1 38")
                 .unwrap()
                 .restored()
         );
         assert!(
-            !Sample::parse("2343 2675 574 3011 80 100 17 35 1 99 66")
+            !Sample::parse("2343 2675 574 3011 80 100 17 35 1 99 66 30 1 18 100 1 38")
                 .unwrap()
                 .restored()
         );
         assert!(Sample::parse("2312 3825").is_err());
     }
+}
+
+#[test]
+fn firmware_handoff_requires_pump_release_even_if_all_fans_are_auto() {
+    let mut s = Sample::parse("571 883 574 1941 42 35 1 35 1 0 31 30 1 18 47 17 47").unwrap();
+    assert!(!s.restored());
+    s.0[14..16].copy_from_slice(&[100, 1]);
+    assert!(s.restored());
 }

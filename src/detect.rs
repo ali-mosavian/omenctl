@@ -25,7 +25,9 @@ fn cooling() -> Result<()> {
         id[0], id[1], id[2], id[3]
     );
     check(&id)?;
-    println!("Fans    Board matches omen886c. CPU and rear adjustable, front and pump read-only.");
+    println!(
+        "Fans    Board matches omen886c. Adaptive CPU, rear and front fans with a startup pump ramp."
+    );
     if Path::new(fan::DEVICE).exists() {
         match fan::sample() {
             Ok(s) => {
