@@ -69,23 +69,10 @@ impl Sensors {
 pub fn prerequisites() -> Result<()> {
     Sensors::new().map(|_| ())
 }
-fn target(ec: u16, peak: u16) -> Result<[u8; 2]> {
-    if !(15..89).contains(&ec) || !(15..93).contains(&peak) {
-        return Err("temperature outside curve".into());
-    }
-    Ok(match ec.max(peak.saturating_sub(3)) {
-        ..=83 => [30, 48],
-        84 => [30, 49],
-        85 => [31, 51],
-        86 => [32, 54],
-        87 => [35, 59],
-        88 => [39, 66],
-        _ => [43, 72],
-    })
-}
-fn step(prev: [u8; 2], goal: [u8; 2], down: bool) -> [u8; 2] {
-    std::array::from_fn(|i| goal[i].max(prev[i].saturating_sub(if down { [1, 2][i] } else { 0 })))
-}
+mod ramp;
+use ramp::Ramp;
+#[cfg(test)]
+use ramp::target;
 fn wants_override(s: &Sample, active: bool) -> bool {
     let [_, _, _, _, ec, _, _, _, _, cpu, rear] = s.0;
     if active {
@@ -97,12 +84,11 @@ fn wants_override(s: &Sample, active: bool) -> bool {
 
 struct Override {
     device: File,
-    duty: [u8; 2],
-    changed: Instant,
+    ramp: Ramp,
 }
 fn tick(active: &mut Option<Override>, s: &Sample, peak: Option<u16>) -> Result<()> {
-    let goal = peak.map(|t| target(s.0[4], t)).transpose()?;
-    let Some(goal) = goal.filter(|_| wants_override(s, active.is_some())) else {
+    let request = peak.map(|t| ramp::Request::new(s.0[4], t)).transpose()?;
+    let Some(request) = request.filter(|_| wants_override(s, active.is_some())) else {
         // Closing the owner's descriptor releases both channels in the driver.
         if active.take().is_some() && !sample()?.restored() {
             return Err("automatic control could not be verified".into());
@@ -115,20 +101,18 @@ fn tick(active: &mut Option<Override>, s: &Sample, peak: Option<u16>) -> Result<
         }
         (4, state)
     } else {
+        let Some(ramp) = Ramp::start([s.0[9] as u8, s.0[10] as u8], request) else {
+            return Ok(());
+        };
         (
             3,
             Override {
                 device: File::options().write(true).open(DEVICE)?,
-                duty: [goal[0].max(s.0[9] as u8), goal[1].max(s.0[10] as u8)],
-                changed: Instant::now(),
+                ramp,
             },
         )
     };
-    let next = step(
-        state.duty,
-        goal,
-        state.changed.elapsed() >= Duration::from_secs(3),
-    );
+    let next = state.ramp.advance(request);
     match state.device.write(&[op, next[0], next[1]]) {
         Ok(3) => (),
         Ok(_) => return Err("short fan command".into()),
@@ -141,10 +125,6 @@ fn tick(active: &mut Option<Override>, s: &Sample, peak: Option<u16>) -> Result<
             return Err(e.into());
         }
         Err(e) => return Err(e.into()),
-    }
-    if next != state.duty {
-        state.changed = Instant::now();
-        state.duty = next;
     }
     *active = Some(state);
     Ok(())
@@ -171,6 +151,7 @@ fn control(sensors: &Sensors, duration: Duration, service: Option<&UnixDatagram>
             if reported != Some(mode) {
                 let ready = if reported.is_none() { "READY=1\n" } else { "" };
                 socket.send(format!("{ready}WATCHDOG=1\nSTATUS={mode}").as_bytes())?;
+                eprintln!("{mode}");
                 reported = Some(mode);
             } else {
                 socket.send(b"WATCHDOG=1")?;
@@ -229,12 +210,6 @@ mod tests {
         s.0[4] = 60;
         assert!(!wants_override(&s, true));
         assert!(tick(&mut active, &idle, Some(93)).is_err());
-    }
-    #[test]
-    fn rises_immediately_slows_in_steps() {
-        assert_eq!(step([34, 59], [30, 48], false), [34, 59]);
-        assert_eq!(step([34, 59], [30, 48], true), [33, 57]);
-        assert_eq!(step([30, 48], [39, 66], false), [39, 66]);
     }
     #[test]
     fn monotone_and_bounded() {

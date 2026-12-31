@@ -91,7 +91,11 @@ The first test runs adaptive control for five minutes. The second requests 60% r
 
 ### How quiet mode works
 
-The service requests control at 70°C on the HP sensor once fan and pump readings meet the driver’s safety minimums. It hands control back at 60°C or below. Every half second it takes the higher of the HP reading and the hottest core or package reading minus 3°C. Duty rises immediately. After three seconds without a change it may fall by one CPU point and two rear points.
+HP firmware handles idle and low speeds. At 70°C on the HP sensor, the service can take over once all four RPM checks pass. To avoid a sudden jump, it normally waits for the CPU and rear fans to reach at least 29% and 47% duty respectively. It hands control back at 60°C or below. See mode changes with `journalctl -u omen-fan.service`.
+
+Every half second the controller takes the higher of the HP reading and the hottest core or package reading minus 3°C. Each fan waits for one second of sustained demand before speeding up and three seconds before slowing down. It then moves one percentage point per second in either direction. A change of direction resets the wait.
+
+At 87°C on HP’s sensor or 90°C on any CPU sensor, increases take effect immediately. The table shows target duty while adaptive control is active. The service cannot smooth changes made by firmware.
 
 | Curve input | CPU duty | Rear duty |
 |---|---:|---:|
