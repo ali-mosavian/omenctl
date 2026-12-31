@@ -66,6 +66,9 @@ impl Sensors {
         Ok(Some(max.div_ceil(1000) as u16))
     }
 }
+pub fn prerequisites() -> Result<()> {
+    Sensors::new().map(|_| ())
+}
 fn target(ec: u16, peak: u16) -> Result<[u8; 2]> {
     if !(15..89).contains(&ec) || !(15..93).contains(&peak) {
         return Err("temperature outside curve".into());
@@ -190,7 +193,7 @@ pub fn run(arg: &str) -> Result<()> {
         socket.set_nonblocking(true)?;
         (Duration::MAX, Some(socket))
     } else {
-        let seconds = arg.parse::<u64>()?;
+        let seconds = arg.parse::<u64>().map_err(|_| "expected 1–86400 seconds")?;
         if !(1..=86400).contains(&seconds) {
             return Err("expected 1–86400 seconds".into());
         }

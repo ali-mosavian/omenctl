@@ -2,6 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 bin=./target/release/omenctl
+if [[ ! -x "$bin" ]]; then echo "Run make first." >&2; exit 1; fi
+if [[ $# -lt 2 && "${1:-}" != status ]] || [[ "${2:-}" == --help || "${2:-}" == -h ]]; then
+    exec "$bin" "$@"
+fi
 case "${1:-}" in
   status|fan|quiet)
     if [[ -c /dev/omen886c ]]; then exec sudo "$bin" "$@"; fi

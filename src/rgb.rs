@@ -15,9 +15,23 @@ fn matches_device(device: &std::path::Path) -> bool {
             .is_ok_and(|d| d == include_bytes!("tracerled.hid"))
 }
 
-pub fn find() -> Result<PathBuf> {
+pub fn status() -> Result<()> {
+    let path = find()?;
+    println!(
+        "TracerLED 103c:84fd detected ({})",
+        path.file_name().unwrap().to_string_lossy()
+    );
+    println!("  Try all, front, bar, fan or cpu. Wiring varies by model.");
+    println!(
+        "  Use off, cycle, solid, breathe or blink. Brightness levels are 25, 50, 75 and 100."
+    );
+    println!("  Current colours and physical zone presence cannot be read back.");
+    Ok(())
+}
+
+fn find() -> Result<PathBuf> {
     let mut found = None;
-    for entry in fs::read_dir("/sys/class/hidraw")? {
+    for entry in fs::read_dir("/sys/class/hidraw").map_err(|_| "no hidraw devices available")? {
         let entry = entry?;
         if matches_device(&entry.path().join("device")) && found.replace(entry.path()).is_some() {
             return Err("multiple TracerLED devices".into());
@@ -50,11 +64,12 @@ fn reports(args: &[&str]) -> Result<Vec<[u8; 58]>> {
                 "breathe" => 6,
                 _ => 8,
             };
+            let color = color.strip_prefix('#').unwrap_or(color);
             if color.len() != 6 || !color.bytes().all(|c| c.is_ascii_hexdigit()) {
                 return Err("expected RRGGBB".into());
             }
             b[8..11].copy_from_slice(&u32::from_str_radix(color, 16)?.to_be_bytes()[1..]);
-            b[48] = pct.parse()?;
+            b[48] = pct.parse().map_err(|_| "brightness must be 25/50/75/100")?;
             if !matches!(b[48], 25 | 50 | 75 | 100) {
                 return Err("brightness must be 25/50/75/100".into());
             }

@@ -1,85 +1,145 @@
 # omenctl
 
-For Omen’s HP 886C, BIOS F.10, Linux x86-64. Run from ~/work/personal/omenctl.
+A Linux command-line tool for HP OMEN desktop cooling, TracerLED case lighting and ENE RGB memory. Each feature works independently. **Lighting needs only the CLI.** Fan control requires a matching board and BIOS, a kernel module and, for automatic startup, systemd.
 
-    ./omen status
-    systemctl status omen-fan.service
-    ./omen rgb all off
-    ./omen rgb bar solid 0077FF 25
-    ./omen ram status
-    ./omen ram off
-    ./omen ram rainbow
+## Supported hardware
 
-Omen runs `omen-fan.service` at boot. The service loads the signed DKMS driver and runs `/usr/local/bin/omenctl quiet continuous`. Systemd checks its heartbeat and retries 15 seconds after an exit. Firmware controls the fans during recovery. Use `sudo systemctl stop omen-fan` to return to firmware and `sudo systemctl start omen-fan` to resume. Stopping the service leaves the module available for telemetry.
-
-The service uses installed copies of the binary and driver. Editing this directory does not change the running controller. DKMS sources are in /usr/src/omen886c-0.1.0. Unit and DKMS configuration are in packaging/.
-
-## Cooling
-
-With the service stopped, run `./omen quiet 300` for five minutes of adaptive cooling. Duration is 1–86400 seconds. The command stays in the foreground. Ctrl-C returns both fans to firmware control. The front fan and pump always stay on firmware control.
-
-At idle the service keeps the watchdog alive while firmware controls cooling. At 70°C on HP’s sensor it requests the adaptive curve if the driver permits it. The service releases both fans at 60°C or below. Check the current mode with `systemctl status omen-fan`.
-
-The curve uses the higher of HP’s CPU temperature and the hottest Linux core or package reading minus 3°C. It samples every half second. Duty increases immediately. Every three seconds it can drop by one CPU point and two rear points.
-
-| Input °C | CPU % | Rear % |
-|---|---:|---:|
-| ≤83 | 30 | 48 |
-| 84 | 30 | 49 |
-| 85 | 31 | 51 |
-| 86 | 32 | 54 |
-| 87 | 35 | 59 |
-| 88 | 39 | 66 |
-| 89 | 43 | 72 |
-
-Quiet mode ends at 89°C on HP’s sensor, 93°C on any core or package sensor, or any change to Linux thermal throttle counters. A zero CPU reading releases the override and keeps the service monitoring until valid readings return. Other sensor errors stop the controller. The driver monitors all four tachometers, requires renewal within two seconds, and releases on close or suspend. These guards depend on a working kernel. Test under your workload before extended use.
-
-### Manual pulses
-
-`./omen fan` controls one CPU or rear fan at a time, 35–100% for 1–30 seconds. Front and pump are read-only. The reported duty can lag by a second. HP ramps down gradually after release. These are temporary overrides, not a persistent curve.
-
-The C driver only matches this model and firmware. It checks all four tachometers, EC temperature and existing control state. A reduction is limited to five percentage points and requires under 70°C throughout. Other requests require under 88°C. A tachometer drop over 10% from baseline, even on another channel, ends the override. These are conservative software limits chosen for testing. A busy error can indicate a safety limit. The driver releases the override on interruption or timeout. This protection depends on a working kernel. Avoid suspend during an override.
-
-Validated CPU and rear increases, timeout, interruption, concurrent write rejection and automatic control readback.
-
-## Lighting
-
-The [TracerLED protocol](https://github.com/leogeal/omen-led#protocol) uses one report per zone. Individual names follow [OpenRGB’s OMEN mapping](https://gitlab.com/CalcProgrammer1/OpenRGB/-/tree/master/Controllers/HPOmen30LController). Only all-off was visually checked. The GPU logo has no supported NVIDIA lighting zone on this card.
-
-### RAM LEDs
-
-Omen’s four G.Skill Trident Z sticks share SMBus 0 at `0x77`. Each has five LED positions. A command changes the same positions on all four sticks. Use `./omen ram off` to turn them off independently of the case lighting.
-
-Run `./omen ram status` to see the controller ID, bus, address, LED count, mode number and stored colours. Mode 0 means the LEDs are off even if colours are still listed.
-
-| Mode | Example | Effect |
+| Feature | Requirements | Verified on hardware |
 |---|---|---|
-| 0 | `./omen ram off` | Turn off the LEDs and keep the palette |
-| 1 | `./omen ram solid 101010` | Set all LEDs to dim white |
-| 1 | `./omen ram solid FF0000 FFA500 FFFF00 00FF00 0000FF` | Set positions 1–5 in controller order |
-| 1 | `./omen ram led 3 400040` | Switch to static lighting and change only position 3 |
-| 2 | `./omen ram breathe 002244 --speed 2` | Fade blue in and out |
-| 4 | `./omen ram cycle` | Cycle through the spectrum |
-| 5 | `./omen ram rainbow` | Show a rainbow |
-| 9 | `./omen ram chase 440000 220000 110000 000000 000000 --speed 4` | Chase a fading red pattern |
-| 11 | `./omen ram wave` | Run a spectrum wave |
+| Fan speeds and control | HP `OMEN 30L Desktop GT13-1xxx`, board `886C`, BIOS `F.10`. The driver checks all four identifiers, including vendor `HP`. | Core i7-11700K, Ubuntu 24.04 x86-64, Linux 6.8 |
+| Adaptive cooling | Same board, Intel `coretemp` with eight cores and one package reporting 100°C critical temperature, thermal counters for 16 logical CPUs | CPU and rear fan control. Front fan and pump monitoring only |
+| Case lighting | USB TracerLED `103c:84fd` with the matching 57-byte HID report layout | All-off confirmed on the OMEN 30L. Individual zone wiring may vary |
+| RAM lighting | ENE `DIMM_LED-0102` or `DIMM_LED-0103` (up to five LEDs), or `AUDA0-E6K5-0101` (up to ten). Intel I801 or PIIX4 SMBus | Four G.Skill Trident Z RGB DDR4 sticks, `DIMM_LED-0103` on I801. Other listed combinations are untested |
 
-**Colours.** Use six hex digits in `RRGGBB` order. Quote a leading hash, as in `'#0077FF'`. For `solid`, `breathe` and `chase`, supply one colour for all positions or exactly one per LED. To dim a colour, reduce its channel values. For example, use `000020` for dim blue and `0000FF` for full blue.
+The kernel driver writes hardware registers specific to this firmware. Keep its model checks intact. GPU logos and laptop fan controllers are outside the tool’s scope.
 
-**Speed.** Append `--speed 1` (slowest) through `--speed 5` (fastest) to any animation. Omitting it keeps the previous speed. The controller runs the animation after the command exits. Settings are applied without saving to flash.
+## Install the CLI
 
-**Other ENE memory.** For a known lighting address, use `./omen ram --bus 0 --address 0x71 status` with the actual bus and address. The tool accepts `0x70`–`0x77` and does not scan or remap devices. Close other RGB software before use.
+Use Linux x86-64, Git, GNU Make, a C compiler and Rust 1.89 or newer with Cargo. On Ubuntu, install the build tools below. If Rust is missing or too old, install the stable toolchain with [rustup](https://rustup.rs/).
 
-[ENE layouts](https://gitlab.com/CalcProgrammer1/OpenRGB/-/tree/master/Controllers/ENESMBusController) include DIMM_LED-0102 and DIMM_LED-0103 (up to five LEDs) and AUDA0-E6K5-0101 (up to ten). Only DIMM_LED-0103 on Intel I801 was hardware tested. The tool also recognizes PIIX4 SMBus adapters. It checks signatures and array bounds before changing lighting, verifies register readback and attempts rollback on failure.
+```sh
+sudo apt update
+sudo apt install git build-essential
+rustc --version
+git clone https://github.com/ali-mosavian/omenctl.git
+cd omenctl
+make
+cargo test --locked
+sudo make install
+omenctl detect
+```
 
-## Standalone rebuild on Omen
+Build as your normal user. Run the remaining `make` commands from the checkout. Installation alone does not start a service or change any hardware settings.
 
-    export PATH="$HOME/.cargo/bin:$PATH" RUSTUP_TOOLCHAIN=1.99.0
-    cargo test --offline
-    cargo build --release --offline
-    k=/lib/modules/$(uname -r)/build
-    make -C "$k" M="$PWD/driver" W=1 modules
-    sudo "$k/scripts/sign-file" sha256 /var/lib/shim-signed/mok/MOK.{priv,der} driver/omen886c.ko
-    ./omen status
+## Find available controls
 
-Rebuild and sign again after kernel changes. Review driver sources before signing. The ignored status test requires the module loaded and read access to /dev/omen886c.
+| Command | What it tells you |
+|---|---|
+| `omenctl detect` | Board and BIOS match, fan driver and sensor availability, TracerLED zones to try and supported SMBus adapters. No RAM address scan |
+| `omenctl detect --fans` | Checks board and adaptive sensor prerequisites before driver installation. Exits nonzero on a mismatch |
+| `sudo omenctl status` | Temperatures, RPM, duty, ownership and current limits for manual pulses. Requires the fan driver |
+| `omenctl rgb status` | Case controller identity, possible zones, effects and brightness levels |
+| `sudo omenctl ram status` | ENE controller, LED count, current mode, stored speed and palette at bus 0, address `0x77`. Use only for a known ENE lighting endpoint |
+
+Use `omenctl --help` for the command list or `omenctl help ram`, `omenctl rgb --help`, `omenctl fan --help` and `omenctl quiet --help` for examples. Device access may require sudo.
+
+## Optional fan driver and boot service
+
+First check compatibility. If `coretemp` is missing, try `sudo modprobe coretemp` and check again. On a matching Ubuntu system with systemd, install DKMS and the headers for the running kernel.
+
+```sh
+omenctl detect --fans
+sudo apt install dkms linux-headers-$(uname -r) mokutil
+mokutil --sb-state
+sudo make install-fans
+sudo modprobe omen886c
+sudo omenctl status
+```
+
+The installer stages the driver sources and service, checks prerequisites and uses DKMS to build the module. DKMS can rebuild it for new kernels with matching headers. Check `dkms status -m omen886c` after a kernel upgrade.
+
+**Secure Boot.** If the kernel rejects the module signing key, follow [Ubuntu’s MOK enrollment instructions](https://documentation.ubuntu.com/security/security-features/platform-protections/secure-boot/). Enrollment may require a reboot. Retry the last two commands after enrollment. Keep firmware cooling in charge until the driver loads and the readings look plausible.
+
+### Start now and on every boot
+
+```sh
+sudo systemctl enable --now omen-fan.service
+systemctl is-enabled omen-fan.service
+systemctl status omen-fan.service
+```
+
+Expect `active (running)`. At idle, `Firmware cooling, monitoring` is normal. Under load, `Adaptive fan curve` means the driver controls the CPU and rear fans. The service loads the module at startup and monitors cooling even when no override is active. It does not set lighting at boot.
+
+| Task | Command |
+|---|---|
+| Inspect recent errors | `sudo journalctl -u omen-fan.service -n 30 --no-pager` |
+| Return to firmware until the next start | `sudo systemctl stop omen-fan.service` |
+| Resume monitoring | `sudo systemctl start omen-fan.service` |
+| Stop and disable startup | `sudo systemctl disable --now omen-fan.service` |
+
+### Try cooling in the foreground
+
+Stop the service first if enabled. Run one command at a time. Ctrl-C releases the override.
+
+```sh
+sudo omenctl status
+sudo omenctl quiet 300
+sudo omenctl fan rear 60 3
+```
+
+The first test runs adaptive control for five minutes. The second requests 60% rear duty for three seconds. Check the range reported by `status` first. A pulse accepts 35–100% for 1–30 seconds. Reductions require a temperature below 70°C and cannot exceed five percentage points. At idle a channel can report 0% duty while still spinning. The driver declines a pulse on that channel. An unavailable or busy channel should be left on automatic.
+
+### How quiet mode works
+
+The service requests control at 70°C on the HP sensor once fan and pump readings meet the driver’s safety minimums. It hands control back at 60°C or below. Every half second it takes the higher of the HP reading and the hottest core or package reading minus 3°C. Duty rises immediately. After three seconds without a change it may fall by one CPU point and two rear points.
+
+| Curve input | CPU duty | Rear duty |
+|---|---:|---:|
+| ≤83°C | 30% | 48% |
+| 84°C | 30% | 49% |
+| 85°C | 31% | 51% |
+| 86°C | 32% | 54% |
+| 87°C | 35% | 59% |
+| 88°C | 39% | 66% |
+| 89°C | 43% | 72% |
+
+Overrides end at 89°C on the HP sensor, 93°C on a CPU sensor, or a change in thermal throttle counters. A zero CPU temperature reading returns control to firmware while monitoring continues. The kernel checks all four tachometers and releases the override on close, suspend or two seconds without renewal. These safeguards depend on a working kernel. Monitor temperatures under your own workload.
+
+## Case lighting
+
+```sh
+omenctl rgb status
+sudo omenctl rgb bar solid 0077FF 25
+sudo omenctl rgb fan breathe FF5500 50
+sudo omenctl rgb all cycle
+sudo omenctl rgb all off
+```
+
+Choose `all`, `front`, `bar`, `fan` or `cpu`. The effects `solid`, `breathe` and `blink` take a six-digit RGB colour and brightness of 25, 50, 75 or 100. The effects `off` and `cycle` take no extra arguments. The [TracerLED protocol](https://github.com/leogeal/omen-led#protocol) cannot confirm the visible result. Zone names follow [OpenRGB’s OMEN mapping](https://gitlab.com/CalcProgrammer1/OpenRGB/-/tree/master/Controllers/HPOmen30LController).
+
+## RAM lighting
+
+Close other RGB software. Use the adapter listed by `omenctl detect` and a known ENE lighting address. If the userspace interface is missing, run `sudo modprobe i2c-dev`. A detected SMBus adapter alone does not establish RAM compatibility.
+
+The default is bus 0, address `0x77`. For a different known endpoint, place both options before the command, for example `sudo omenctl ram --bus 1 --address 0x71 status`. Addresses `0x70`–`0x77` are accepted. The tool does not scan or remap devices.
+
+On the tested system all four sticks share one address and mirror the same five LED positions. Numbering starts at 1 in controller order. Use one `RRGGBB` colour or exactly one per LED. Reduce the RGB values to dim a colour, for example `000020` for dim blue.
+
+| Command | Result |
+|---|---|
+| `sudo omenctl ram status` | Read the mode, LED count, speed and stored colours |
+| `sudo omenctl ram solid 101010` | Dim white |
+| `sudo omenctl ram solid FF0000 FFA500 FFFF00 00FF00 0000FF` | Five colours in order |
+| `sudo omenctl ram led 3 400040` | Select static mode and change only position 3 |
+| `sudo omenctl ram breathe 002244 --speed 2` | Fade blue in and out |
+| `sudo omenctl ram chase 440000 220000 110000 000000 000000 --speed 4` | Chase a fading red pattern |
+| `sudo omenctl ram cycle` | Cycle through the spectrum |
+| `sudo omenctl ram rainbow` | Show a rainbow |
+| `sudo omenctl ram wave` | Run a spectrum wave |
+| `sudo omenctl ram off` | Turn off the LEDs and keep the palette |
+
+Animations accept `--speed 1` (slowest) through `--speed 5` (fastest). Omit it to preserve the previous setting. The controller runs animations independently. Changes are verified by register readback and applied without a flash save. See [OpenRGB’s ENE controller layouts](https://gitlab.com/CalcProgrammer1/OpenRGB/-/tree/master/Controllers/ENESMBusController).
+
+## Remove
+
+If you installed fan support, run `sudo make uninstall-fans` first. This stops and disables the service, unloads the driver and removes its DKMS registration. Run `sudo make uninstall` to remove the CLI.

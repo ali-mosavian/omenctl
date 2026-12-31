@@ -1,5 +1,6 @@
 mod bus;
 use super::Result;
+pub use bus::adapters;
 use std::{thread, time::Duration};
 
 const MODE: u16 = 0x8021;
@@ -85,55 +86,95 @@ fn rbg(s: &str) -> Result<[u8; 3]> {
     let [_, r, g, b] = u32::from_str_radix(s, 16)?.to_be_bytes();
     Ok([r, b, g])
 }
-fn changes(info: &Layout, args: &[&str]) -> Result<Vec<(u16, u8)>> {
-    let mut changes = vec![];
-    let (args, speed) = match args {
-        [cmd @ .., "--speed", s] => {
-            let v = s.parse::<u8>()?;
-            if !(1..=5).contains(&v) {
-                return Err("speed must be 1 (slow) to 5 (fast)".into());
+const MODES: &[(&str, u8)] = &[
+    ("off", 0),
+    ("solid", 1),
+    ("breathe", 2),
+    ("cycle", 4),
+    ("rainbow", 5),
+    ("chase", 9),
+    ("wave", 11),
+];
+
+struct Effect {
+    mode: u8,
+    speed: Option<u8>,
+    led: Option<u8>,
+    palette: Vec<[u8; 3]>,
+}
+impl Effect {
+    fn parse(args: &[&str]) -> Result<Self> {
+        let (args, speed) = match args {
+            [cmd @ .., "--speed", s] => {
+                let v = s.parse::<u8>().map_err(|_| "expected speed 1–5")?;
+                if !(1..=5).contains(&v) {
+                    return Err("speed must be 1 (slow) to 5 (fast)".into());
+                }
+                (cmd, Some(5 - v))
             }
-            (cmd, Some(5 - v))
+            _ => (args, None),
+        };
+        let (name, led, palette) = match args {
+            ["led", pos, c] => {
+                let n = pos.parse::<u8>().map_err(|_| "LED index must start at 1")?;
+                if !(1..=10).contains(&n) {
+                    return Err(
+                        "LED index outside 1–10. Check ram status for the actual count".into(),
+                    );
+                }
+                ("solid", Some(n), vec![rbg(c)?])
+            }
+            [cmd @ ("solid" | "breathe" | "chase"), colors @ ..]
+                if !colors.is_empty() && colors.len() <= 10 =>
+            {
+                (
+                    *cmd,
+                    None,
+                    colors.iter().map(|s| rbg(s)).collect::<Result<_>>()?,
+                )
+            }
+            [cmd @ ("cycle" | "rainbow" | "wave" | "off")] => (*cmd, None, vec![]),
+            _ => return Err("invalid RAM effect or colour arguments".into()),
+        };
+        let mode = MODES.iter().find(|(n, _)| *n == name).unwrap().1;
+        if speed.is_some() && mode < 2 {
+            return Err("speed requires an animation".into());
         }
-        _ => (args, None),
-    };
-    let mode = match args {
-        ["off"] => 0,
-        ["cycle"] => 4,
-        ["rainbow"] => 5,
-        ["wave"] => 11,
-        ["led", pos, c] => {
-            let n = pos.parse::<u8>()?;
-            if !(1..=info.count).contains(&n) {
+        Ok(Self {
+            mode,
+            speed,
+            led,
+            palette,
+        })
+    }
+    fn plan(&self, info: &Layout) -> Result<Vec<(u16, u8)>> {
+        let mut changes = vec![];
+        if let Some(n) = self.led {
+            if n > info.count {
                 return Err(format!("LED must be 1–{}", info.count).into());
             }
             let start = info.base + 3 * u16::from(n - 1);
-            changes.extend((start..).zip(rbg(c)?));
-            1
-        }
-        [effect @ ("solid" | "breathe" | "chase"), colors @ ..] => {
-            if colors.len() != 1 && colors.len() != info.count as usize {
+            changes.extend((start..).zip(self.palette[0]));
+        } else if !self.palette.is_empty() {
+            if self.palette.len() != 1 && self.palette.len() != info.count as usize {
                 return Err(format!("provide one colour or {} colours", info.count).into());
             }
-            for (i, c) in colors.iter().cycle().take(info.count as usize).enumerate() {
-                changes.extend((info.base + 3 * i as u16..).zip(rbg(c)?));
-            }
-            match *effect {
-                "solid" => 1,
-                "breathe" => 2,
-                _ => 9,
+            for (i, c) in self
+                .palette
+                .iter()
+                .cycle()
+                .take(info.count as usize)
+                .enumerate()
+            {
+                changes.extend((info.base + 3 * i as u16..).zip(*c));
             }
         }
-        _ => return Err("invalid RAM command, see --help".into()),
-    };
-    if let Some(speed) = speed {
-        if mode < 2 {
-            return Err("speed requires an animation".into());
+        if let Some(speed) = self.speed {
+            changes.push((SPEED, speed))
         }
-        changes.push((SPEED, speed));
+        changes.push((MODE, self.mode));
+        Ok(changes)
     }
-    changes.push((MODE, mode));
-    Ok(changes)
 }
 fn apply(bus: &impl Registers, plan: &[(u16, u8)]) -> Result<()> {
     for &(reg, value) in plan {
@@ -168,10 +209,18 @@ pub fn run(args: &[&str]) -> Result<()> {
     if args.is_empty() || args[0].starts_with('-') {
         return Err("expected RAM command, see --help".into());
     }
-    let bus = bus::Bus::open(target)?;
+    let effect = (args != ["status"])
+        .then(|| Effect::parse(args))
+        .transpose()?;
+    let bus = bus::Bus::open(target).map_err(|e| {
+        format!(
+            "bus {} address {:#04x} — {e}. Check permissions and i2c-dev. Run omenctl detect to list adapters.",
+            target.bus, target.address
+        )
+    })?;
     let info = detect(&bus)?;
-    if args != ["status"] {
-        let plan = changes(&info, args)?;
+    if let Some(effect) = effect {
+        let plan = effect.plan(&info)?;
         update(&bus, &plan)?;
     }
     let bytes = bus.bytes(info.base, 3 * u16::from(info.count))?;
@@ -182,15 +231,30 @@ pub fn run(args: &[&str]) -> Result<()> {
         .map(|c| format!("{:02X}{:02X}{:02X}", c[0], c[2], c[1]))
         .collect::<Vec<_>>()
         .join(" ");
+    let mode = bus.get(MODE)?;
+    let name = MODES
+        .iter()
+        .find(|(_, id)| *id == mode)
+        .map_or("unknown", |(name, _)| *name);
+    let speed = 5u8
+        .checked_sub(bus.get(SPEED)?)
+        .filter(|v| *v != 0)
+        .map_or_else(|| "unknown".into(), |v| v.to_string());
     println!(
-        "{} i2c-{} {:#04x} · {} LEDs · mode {} · stored colours {}",
-        info.name,
-        target.bus,
-        target.address,
-        info.count,
-        bus.get(MODE)?,
-        colors
+        "{} · bus {} · {:#04x} · {} LEDs",
+        info.name, target.bus, target.address, info.count
     );
+    println!("Mode {name} ({mode}) · stored speed {speed}/5 · palette {colors}");
+    if args == ["status"] {
+        println!(
+            "LED indices 1–{}. Choose one colour or {}. Animation speeds 1–5.",
+            info.count, info.count
+        );
+        println!(
+            "Available commands include {}. See omenctl ram --help.",
+            MODES.iter().map(|m| m.0).collect::<Vec<_>>().join(", ")
+        );
+    }
     Ok(())
 }
 
@@ -201,6 +265,9 @@ mod tests {
         cell::{Cell, RefCell},
         collections::BTreeMap,
     };
+    fn changes(info: &Layout, args: &[&str]) -> Result<Vec<(u16, u8)>> {
+        Effect::parse(args)?.plan(info)
+    }
     fn omen() -> Layout {
         layout(b"DIMM_LED-0103\0\0\0", 5).unwrap()
     }

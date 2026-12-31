@@ -18,6 +18,33 @@ impl Sample {
     pub(crate) fn restored(&self) -> bool {
         self.0[5..9] == [35, 1, 35, 1]
     }
+    fn pulse_range(&self, duty: u16) -> Option<u16> {
+        let [cpu, rear, front, pump, temp, ..] = self.0;
+        if !self.restored()
+            || !(15..88).contains(&temp)
+            || !(10..=100).contains(&duty)
+            || [cpu, rear, front, pump]
+                .iter()
+                .any(|rpm| !(300..=6500).contains(rpm))
+        {
+            return None;
+        }
+        Some(35.max(if temp < 70 { duty - 5 } else { duty }))
+    }
+    pub(crate) fn limits(&self) {
+        let range = |d| {
+            self.pulse_range(d)
+                .map_or_else(|| "unavailable".into(), |low| format!("{low}–100%"))
+        };
+        println!(
+            "Manual pulse limits from current readings (1–30 s): CPU {}, rear {}.",
+            range(self.0[9]),
+            range(self.0[10])
+        );
+        println!(
+            "Stop omen-fan.service before manual tests. The driver rechecks limits on each request."
+        );
+    }
     pub(crate) fn show(&self) {
         let [cpu, rear, front, pump, temp, _, c, _, r, d1, d2] = self.0;
         let mode = |m: u16| if m & 16 == 0 { "auto" } else { "manual" };
@@ -39,8 +66,8 @@ fn request(channel: &str, duty: &str, seconds: &str) -> Result<[u8; 3]> {
         "rear" => 2,
         _ => return Err("select cpu or rear".into()),
     };
-    let d = duty.parse()?;
-    let t = seconds.parse()?;
+    let d = duty.parse().map_err(|_| "expected 35–100 percent")?;
+    let t = seconds.parse().map_err(|_| "expected 1–30 seconds")?;
     if !(35..=100).contains(&d) || !(1..=30).contains(&t) {
         return Err("expected 35–100 percent, 1–30 seconds".into());
     }
@@ -49,7 +76,9 @@ fn request(channel: &str, duty: &str, seconds: &str) -> Result<[u8; 3]> {
 pub fn run(args: &[&str]) -> Result<()> {
     let cmd = match args {
         ["status"] => {
-            sample()?.show();
+            let s = sample()?;
+            s.show();
+            s.limits();
             return Ok(());
         }
         ["fan", fan, duty, secs] => request(fan, duty, secs)?,
@@ -58,7 +87,9 @@ pub fn run(args: &[&str]) -> Result<()> {
     let before = sample()?;
     before.show();
     if !before.restored() {
-        return Err("unexpected fan state".into());
+        return Err(
+            "fans are under manual control. Stop the active controller before testing".into(),
+        );
     }
     let mut device = File::options().write(true).open(DEVICE)?;
     let writer = thread::spawn(move || device.write(&cmd));
@@ -81,6 +112,17 @@ pub fn run(args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pulse_hints_follow_idle_and_temperature_guards() {
+        let mut s = Sample([562, 898, 571, 1595, 39, 35, 1, 35, 1, 0, 32]);
+        assert_eq!(s.pulse_range(0), None);
+        assert_eq!(s.pulse_range(32), Some(35));
+        assert_eq!(s.pulse_range(60), Some(55));
+        s.0[4] = 70;
+        assert_eq!(s.pulse_range(60), Some(60));
+        s.0[4] = 88;
+        assert_eq!(s.pulse_range(60), None);
+    }
     #[test]
     fn bounds() {
         assert_eq!(request("cpu", "35", "1").unwrap(), [1, 35, 1]);
