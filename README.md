@@ -1,6 +1,16 @@
 # omenctl
 
-A Linux command-line tool for HP OMEN desktop cooling, TracerLED case lighting and ENE RGB memory. Each feature works independently. **Lighting needs only the CLI.** Fan control requires a matching board and BIOS, a kernel module and, for automatic startup, systemd.
+omenctl is a Linux tool for HP OMEN desktops. Its goal is **quiet, steady cooling that lets the CPU deliver its full performance**.
+
+## Cooling goals
+
+- **Preserve CPU performance.** The default controller leaves CPU power limits and boost settings unchanged. It uses rising package power to start cooling before heat builds up.
+- **Keep noise low.** The controller coordinates the pump and all three fans to keep temperatures in check at the lowest practical fan speeds.
+- **Avoid sudden changes.** The fans ramp up and down gradually. Filtering brief temperature spikes helps keep fan speeds steady between bursts of work.
+
+Thermal safety comes first. The controller can accelerate the fans quickly or return control to firmware for safety. [Adaptive power](#optional-adaptive-power-on-the-i7-11700k) is an opt-in mode that can reduce sustained CPU power as temperatures rise, reducing the need for higher fan speeds.
+
+Cooling requires a matching board and BIOS, a kernel module and, for automatic startup, systemd. The CLI also controls TracerLED case lighting and ENE RGB memory independently of cooling.
 
 [Install the CLI](#install-the-cli) · [Set up cooling at boot](#optional-fan-driver-and-boot-service) · [How cooling works](#how-cooling-works) · [Adaptive power](#optional-adaptive-power-on-the-i7-11700k) · [Case lighting](#case-lighting) · [RAM lighting](#ram-lighting)
 
